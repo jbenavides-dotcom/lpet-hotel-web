@@ -51,7 +51,9 @@ desarrollo. Ninguna lleva `NEXT_PUBLIC_`: son secretos de servidor.
 | Variable | Obligatoria | Para qué |
 |---|---|---|
 | `BITRIX_WEBHOOK_URL` | sí | Webhook entrante de Bitrix24 con scope `crm`. **Con barra final.** Se usa el webhook "crm_only", no el "full" que opera Sofía. |
-| `FORM_EMAIL_WEBHOOK` | no | Webhook de n8n que avisa por correo a `reservations@`. Si se quita, solo queda la notificación interna de Bitrix al responsable. |
+
+> `FORM_EMAIL_WEBHOOK` se eliminó el 14-ago: los formularios ya no tocan n8n.
+> El aviso al equipo lo da Bitrix con una actividad pendiente sobre el deal.
 
 ## Decisiones de arquitectura / gotchas
 

@@ -19,10 +19,11 @@ export const dynamic = "force-dynamic";
 
 const WEBHOOK = process.env.BITRIX_WEBHOOK_URL;
 
-// El aviso por correo a reservations@ lo manda hoy el workflow de n8n. Se deja
-// como reenvío opcional para no perderlo al sacar n8n del camino: si la
-// variable no está, simplemente no se envía y Bitrix notifica al responsable.
-const EMAIL_WEBHOOK = process.env.FORM_EMAIL_WEBHOOK;
+// Sin n8n: el aviso vive dentro de Bitrix. Antes el correo a reservations@ lo
+// mandaba un workflow alojado en la cuenta personal de n8n — una dependencia
+// externa para algo que el CRM ya sabe hacer. Ahora cada mensaje de contacto
+// abre una actividad pendiente para su responsable, que Bitrix le notifica por
+// sus propios canales (campana, app móvil, correo según su configuración).
 
 // Diego Velez (1) y Gerwin Gacia (11739): los dos que ya concentran los
 // contactos y deals del CRM. Se reparten uno y uno.
@@ -69,8 +70,13 @@ async function bitrix<T>(metodo: string, cuerpo: Record<string, unknown>): Promi
     body: JSON.stringify(cuerpo),
   });
   const data = await res.json();
-  if (data.error) {
-    throw new Error(`${metodo}: ${data.error_description || data.error}`);
+  // Bitrix devuelve los errores como {"error": "", "error_description": "..."} —
+  // con `error` en cadena VACÍA. Un `if (data.error)` los da por buenos y el
+  // fallo pasa como éxito, así que hay que mirar ambos campos.
+  if (data.error !== undefined || data.error_description) {
+    throw new Error(
+      `${metodo}: ${data.error_description || data.error || "error sin descripción"}`,
+    );
   }
   return data.result as T;
 }
@@ -122,17 +128,48 @@ async function obtenerOCrearContacto(datos: {
   return { id, creado: true };
 }
 
-/** Reenvía al webhook de n8n para el correo a reservations@. Nunca lanza. */
-async function avisarPorCorreo(payload: unknown): Promise<boolean> {
-  if (!EMAIL_WEBHOOK) return false;
+/**
+ * Abre una actividad pendiente sobre el deal para que le aparezca al
+ * responsable en su lista de tareas del CRM. Reemplaza el correo que antes
+ * mandaba n8n. Nunca lanza: si falla, el deal ya quedó creado y el mensaje no
+ * se pierde — solo se queda sin recordatorio.
+ */
+async function abrirPendiente(datos: {
+  dealId: number;
+  contactId: number;
+  email: string;
+  responsable: number;
+  titulo: string;
+  cuerpo: string;
+}): Promise<boolean> {
   try {
-    const res = await fetch(EMAIL_WEBHOOK, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+    await bitrix<number>("crm.activity.add", {
+      fields: {
+        OWNER_TYPE_ID: 2, // 2 = deal
+        OWNER_ID: datos.dealId,
+        TYPE_ID: 4, // 4 = otro
+        SUBJECT: `Responder: ${datos.titulo}`,
+        DESCRIPTION: datos.cuerpo,
+        DESCRIPTION_TYPE: 3, // 3 = HTML
+        RESPONSIBLE_ID: datos.responsable,
+        COMPLETED: "N",
+        PRIORITY: 2, // media
+        DIRECTION: 1, // entrante
+        // COMMUNICATIONS es obligatorio y no basta con el ENTITY: sin VALUE y
+        // TYPE, Bitrix rechaza la actividad con "not defined or invalid".
+        COMMUNICATIONS: [
+          {
+            VALUE: datos.email,
+            TYPE: "EMAIL",
+            ENTITY_ID: datos.contactId,
+            ENTITY_TYPE_ID: 3, // 3 = contacto
+          },
+        ],
+      },
     });
-    return res.ok;
-  } catch {
+    return true;
+  } catch (e) {
+    console.error("[crm] no se pudo abrir la actividad", e);
     return false;
   }
 }
@@ -151,18 +188,14 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "email" }, { status: 400 });
   }
 
-  // El correo sale primero: si el CRM falla, el mensaje no se pierde igual.
-  const correoOk = await avisarPorCorreo(body);
   const responsable = elegirResponsable(email);
 
-  // Sin credencial no se puede escribir en el CRM, pero el formulario NO debe
-  // romperse por eso: si el correo salió, el mensaje llegó igual. Cubre el
-  // despiste de desplegar antes de cargar la variable en Vercel.
+  // Bitrix es ahora el único destino: sin credencial no hay dónde guardar el
+  // mensaje, así que se devuelve error en vez de responderle "gracias" a quien
+  // escribió y perder lo que mandó.
   if (!WEBHOOK) {
     console.error("[crm] falta BITRIX_WEBHOOK_URL — no se registró en el CRM");
-    return correoOk
-      ? NextResponse.json({ ok: true, crm: false })
-      : NextResponse.json({ ok: false, error: "config" }, { status: 500 });
+    return NextResponse.json({ ok: false, error: "config" }, { status: 500 });
   }
 
   try {
@@ -215,12 +248,20 @@ export async function POST(req: Request) {
       params: { REGISTER_SONET_EVENT: "Y" },
     });
 
-    return NextResponse.json({ ok: true, contactId, dealId, creado });
+    // El recordatorio va después del deal y no bloquea la respuesta: si esto
+    // falla, el mensaje ya está guardado en el CRM.
+    const pendiente = await abrirPendiente({
+      dealId,
+      contactId,
+      email,
+      responsable,
+      titulo: asunto || "consulta desde la web",
+      cuerpo: aHtml(cuerpo),
+    });
+
+    return NextResponse.json({ ok: true, contactId, dealId, creado, pendiente });
   } catch (e) {
-    // Si el correo sí salió, el mensaje está a salvo: se responde OK para no
-    // mostrarle un error al visitante por una falla interna del CRM.
     console.error("[crm]", e);
-    if (correoOk) return NextResponse.json({ ok: true, crm: false });
     return NextResponse.json({ ok: false, error: "crm" }, { status: 502 });
   }
 }
